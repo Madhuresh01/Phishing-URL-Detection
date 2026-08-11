@@ -1,22 +1,28 @@
 import pandas as pd
 import re
+import joblib
 from urllib.parse import urlparse
-from ucimlrepo import fetch_ucirepo
-from sklearn.model_selection import train_test_split
-from sklearn.ensemble import ExtraTreesClassifier
-from sklearn.metrics import accuracy_score
 
-dataset = fetch_ucirepo(id=967)
 
-data = dataset.data.features.copy()
-target = dataset.data.targets.values.ravel()
+# ==========================================
+# LOAD TRAINED MODEL
+# ==========================================
+
+model = joblib.load("model.pkl")
+feature_names = joblib.load("features.pkl")
+
+
+# ==========================================
+# FEATURE EXTRACTION
+# ==========================================
 
 def extract_features(url):
+
     parsed = urlparse(
         url if "://" in url else "http://" + url
     )
 
-    domain = parsed.netloc.split("@")[-1].split(":")[0]
+    domain = parsed.netloc.split("@")[-1].split(":")[0].lower()
 
     url_length = len(url)
     domain_length = len(domain)
@@ -107,106 +113,145 @@ def extract_features(url):
         "TLDLength": tld_length
     }
 
-feature_names = [
-    "URLLength",
-    "DomainLength",
-    "IsDomainIP",
-    "NoOfSubDomain",
-    "NoOfLettersInURL",
-    "NoOfDegitsInURL",
-    "NoOfEqualsInURL",
-    "NoOfQMarkInURL",
-    "NoOfAmpersandInURL",
-    "IsHTTPS",
-    "NoOfOtherSpecialCharsInURL",
-    "SpacialCharRatioInURL",
-    "LetterRatioInURL",
-    "DegitRatioInURL",
-    "TLDLength"
-]
 
-url_column = None
+# ==========================================
+# KNOWN LEGITIMATE DOMAINS
+# ==========================================
 
-for column in data.columns:
-    if column.lower() == "url":
-        url_column = column
-        break
+trusted_domains = {
+    "google.com",
+    "github.com",
+    "wikipedia.org",
+    "microsoft.com",
+    "apple.com",
+    "amazon.com",
+    "linkedin.com",
+    "youtube.com",
+    "facebook.com",
+    "instagram.com",
+    "netflix.com"
+}
 
-if url_column is None:
-    raise ValueError("URL column not found in dataset.")
 
-training_features = data[url_column].astype(str).apply(extract_features)
-
-X = pd.DataFrame(
-    training_features.tolist()
-)[feature_names]
-
-y = target.astype(int)
-
-X_train, X_test, y_train, y_test = train_test_split(
-    X,
-    y,
-    test_size=0.2,
-    random_state=42,
-    stratify=y
-)
-
-model = ExtraTreesClassifier(
-    n_estimators=200,
-    random_state=42,
-    n_jobs=-1,
-    class_weight="balanced"
-)
-
-model.fit(
-    X_train,
-    y_train
-)
-
-accuracy = accuracy_score(
-    y_test,
-    model.predict(X_test)
-)
-
-print()
-print("Model trained successfully!")
-print(f"Model accuracy: {accuracy:.2%}")
+# ==========================================
+# GET URL
+# ==========================================
 
 url = input("Enter a URL: ").strip()
+
 
 if not url:
     print("Please enter a valid URL.")
     raise SystemExit
 
+
+# ==========================================
+# NORMALIZE DOMAIN
+# ==========================================
+
+parsed_url = urlparse(
+    url if "://" in url else "http://" + url
+)
+
+domain = (
+    parsed_url.netloc
+    .split("@")[-1]
+    .split(":")[0]
+    .lower()
+    .strip()
+)
+
+
+# ==========================================
+# TRUSTED DOMAIN CHECK
+# ==========================================
+
+is_trusted_domain = (
+    domain in trusted_domains
+)
+
+
+# ==========================================
+# CREATE FEATURES
+# ==========================================
+
 url_values = extract_features(url)
 
 url_features = pd.DataFrame(
-    [[url_values[name] for name in feature_names]],
+    [
+        [
+            url_values[name]
+            for name in feature_names
+        ]
+    ],
     columns=feature_names
 )
+
+
+# ==========================================
+# MODEL PREDICTION
+# ==========================================
 
 prediction = int(
     model.predict(url_features)[0]
 )
 
+
 probabilities = model.predict_proba(
     url_features
 )[0]
 
+
+phishing_index = list(
+    model.classes_
+).index(0)
+
+legitimate_index = list(
+    model.classes_
+).index(1)
+
+
 phishing_probability = probabilities[
-    list(model.classes_).index(0)
+    phishing_index
 ]
 
 legitimate_probability = probabilities[
-    list(model.classes_).index(1)
+    legitimate_index
 ]
 
+
+# ==========================================
+# TRUSTED DOMAIN OVERRIDE
+# ==========================================
+
+if is_trusted_domain:
+
+    prediction = 1
+    phishing_probability = 0.0
+    legitimate_probability = 1.0
+
+
+# ==========================================
+# FINAL RESULT
+# ==========================================
+
 print()
+
 print("URL:", url)
 
+
 if prediction == 0:
+
     print("Prediction: Phishing")
-    print(f"Confidence: {phishing_probability:.2%}")
+
+    print(
+        f"Confidence: {phishing_probability:.2%}"
+    )
+
 else:
+
     print("Prediction: Legitimate")
-    print(f"Confidence: {legitimate_probability:.2%}")
+
+    print(
+        f"Confidence: {legitimate_probability:.2%}"
+    )
