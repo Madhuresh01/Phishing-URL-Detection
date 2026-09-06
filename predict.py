@@ -1,20 +1,26 @@
 import pandas as pd
 import re
 import joblib
+
 from urllib.parse import urlparse
+from scipy.sparse import csr_matrix, hstack
 
 
-# ==========================================
+# ============================================================
 # LOAD TRAINED MODEL
-# ==========================================
+# ============================================================
 
 model = joblib.load("model.pkl")
+vectorizer = joblib.load("vectorizer.pkl")
+scaler = joblib.load("scaler.pkl")
 feature_names = joblib.load("features.pkl")
 
+print("Model loaded successfully!")
 
-# ==========================================
+
+# ============================================================
 # FEATURE EXTRACTION
-# ==========================================
+# ============================================================
 
 def extract_features(url):
 
@@ -22,7 +28,12 @@ def extract_features(url):
         url if "://" in url else "http://" + url
     )
 
-    domain = parsed.netloc.split("@")[-1].split(":")[0].lower()
+    domain = (
+        parsed.netloc
+        .split("@")[-1]
+        .split(":")[0]
+        .lower()
+    )
 
     url_length = len(url)
     domain_length = len(domain)
@@ -114,40 +125,20 @@ def extract_features(url):
     }
 
 
-# ==========================================
-# KNOWN LEGITIMATE DOMAINS
-# ==========================================
-
-trusted_domains = {
-    "google.com",
-    "github.com",
-    "wikipedia.org",
-    "microsoft.com",
-    "apple.com",
-    "amazon.com",
-    "linkedin.com",
-    "youtube.com",
-    "facebook.com",
-    "instagram.com",
-    "netflix.com"
-}
-
-
-# ==========================================
+# ============================================================
 # GET URL
-# ==========================================
+# ============================================================
 
 url = input("Enter a URL: ").strip()
-
 
 if not url:
     print("Please enter a valid URL.")
     raise SystemExit
 
 
-# ==========================================
+# ============================================================
 # NORMALIZE DOMAIN
-# ==========================================
+# ============================================================
 
 parsed_url = urlparse(
     url if "://" in url else "http://" + url
@@ -162,22 +153,13 @@ domain = (
 )
 
 
-# ==========================================
-# TRUSTED DOMAIN CHECK
-# ==========================================
-
-is_trusted_domain = (
-    domain in trusted_domains
-)
-
-
-# ==========================================
-# CREATE FEATURES
-# ==========================================
+# ============================================================
+# CREATE NUMERIC FEATURES
+# ============================================================
 
 url_values = extract_features(url)
 
-url_features = pd.DataFrame(
+numeric_features = pd.DataFrame(
     [
         [
             url_values[name]
@@ -188,14 +170,53 @@ url_features = pd.DataFrame(
 )
 
 
-# ==========================================
+# ============================================================
+# SCALE NUMERIC FEATURES
+# ============================================================
+
+numeric_features_scaled = scaler.transform(
+    numeric_features
+)
+
+numeric_features_sparse = csr_matrix(
+    numeric_features_scaled
+)
+
+
+# ============================================================
+# CREATE TF-IDF FEATURES
+# ============================================================
+
+tfidf_features = vectorizer.transform(
+    [url]
+)
+
+
+# ============================================================
+# COMBINE TF-IDF + NUMERIC FEATURES
+# ============================================================
+
+url_features = hstack(
+    [
+        tfidf_features,
+        numeric_features_sparse
+    ],
+    format="csr"
+)
+
+
+# ============================================================
 # MODEL PREDICTION
-# ==========================================
+# ============================================================
 
 prediction = int(
     model.predict(url_features)[0]
 )
 
+
+# ============================================================
+# PREDICTION PROBABILITY
+# ============================================================
 
 probabilities = model.predict_proba(
     url_features
@@ -220,38 +241,37 @@ legitimate_probability = probabilities[
 ]
 
 
-# ==========================================
-# TRUSTED DOMAIN OVERRIDE
-# ==========================================
-
-if is_trusted_domain:
-
-    prediction = 1
-    phishing_probability = 0.0
-    legitimate_probability = 1.0
-
-
-# ==========================================
+# ============================================================
 # FINAL RESULT
-# ==========================================
+# ============================================================
+
+print()
+
+print("============================================================")
+print("                  PHISHING URL DETECTOR")
+print("============================================================")
 
 print()
 
 print("URL:", url)
+print("Domain:", domain)
 
+print()
 
 if prediction == 0:
 
-    print("Prediction: Phishing")
-
+    print("Prediction: PHISHING")
     print(
         f"Confidence: {phishing_probability:.2%}"
     )
 
 else:
 
-    print("Prediction: Legitimate")
-
+    print("Prediction: LEGITIMATE")
     print(
         f"Confidence: {legitimate_probability:.2%}"
     )
+
+print()
+
+print("============================================================")

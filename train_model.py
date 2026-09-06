@@ -6,12 +6,16 @@ from urllib.parse import urlparse
 from ucimlrepo import fetch_ucirepo
 
 from sklearn.model_selection import train_test_split
-from sklearn.ensemble import ExtraTreesClassifier
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
     confusion_matrix
 )
+
+from scipy.sparse import csr_matrix, hstack
 
 
 # ============================================================
@@ -24,10 +28,35 @@ data = dataset.data.features.copy()
 target = dataset.data.targets.values.ravel()
 
 print("Dataset loaded successfully!")
+print("Total URLs:", len(data))
 
 
 # ============================================================
-# FEATURE EXTRACTION
+# FIND URL COLUMN
+# ============================================================
+
+url_column = None
+
+for column in data.columns:
+
+    if column.lower() == "url":
+        url_column = column
+        break
+
+
+if url_column is None:
+    raise ValueError("URL column not found in dataset.")
+
+
+urls = (
+    data[url_column]
+    .astype(str)
+    .str.strip()
+)
+
+
+# ============================================================
+# NUMERIC FEATURE EXTRACTION
 # ============================================================
 
 def extract_features(url):
@@ -36,7 +65,12 @@ def extract_features(url):
         url if "://" in url else "http://" + url
     )
 
-    domain = parsed.netloc.split("@")[-1].split(":")[0]
+    domain = (
+        parsed.netloc
+        .split("@")[-1]
+        .split(":")[0]
+        .lower()
+    )
 
     url_length = len(url)
     domain_length = len(domain)
@@ -129,31 +163,8 @@ def extract_features(url):
 
 
 # ============================================================
-# FIND URL COLUMN
+# FEATURE NAMES
 # ============================================================
-
-url_column = None
-
-for column in data.columns:
-
-    if column.lower() == "url":
-        url_column = column
-        break
-
-
-if url_column is None:
-    raise ValueError("URL column not found in dataset.")
-
-
-# ============================================================
-# CREATE FEATURES
-# ============================================================
-
-training_features = (
-    data[url_column]
-    .astype(str)
-    .apply(extract_features)
-)
 
 feature_names = [
     "URLLength",
@@ -173,40 +184,181 @@ feature_names = [
     "TLDLength"
 ]
 
-X = pd.DataFrame(
-    training_features.tolist()
+
+# ============================================================
+# CREATE NUMERIC FEATURES
+# ============================================================
+
+print()
+print("Creating URL features...")
+
+numeric_features = (
+    urls
+    .apply(extract_features)
+)
+
+X_numeric = pd.DataFrame(
+    numeric_features.tolist()
 )[feature_names]
+
+print("Numeric features created!")
+print("Numeric feature shape:", X_numeric.shape)
+
+
+# ============================================================
+# TARGET
+# ============================================================
 
 y = target.astype(int)
 
-
-print("Features created successfully!")
-print("Feature shape:", X.shape)
 print("Target shape:", y.shape)
+
+print()
+print("Class distribution:")
+print("Phishing (0):", (y == 0).sum())
+print("Legitimate (1):", (y == 1).sum())
 
 
 # ============================================================
 # TRAIN / TEST SPLIT
 # ============================================================
 
-X_train, X_test, y_train, y_test = train_test_split(
-    X,
+print()
+print("Splitting dataset...")
+
+(
+    urls_train,
+    urls_test,
+    X_numeric_train,
+    X_numeric_test,
+    y_train,
+    y_test
+) = train_test_split(
+    urls,
+    X_numeric,
     y,
-    test_size=0.2,
+    test_size=0.20,
     random_state=42,
     stratify=y
 )
 
 
+print("Training samples:", len(urls_train))
+print("Testing samples:", len(urls_test))
+
+
 # ============================================================
-# CREATE MODEL
+# TF-IDF
 # ============================================================
 
-model = ExtraTreesClassifier(
-    n_estimators=200,
-    random_state=42,
-    n_jobs=-1,
-    class_weight="balanced"
+print()
+print("Creating character-level TF-IDF features...")
+print("This may take some time...")
+
+
+vectorizer = TfidfVectorizer(
+    analyzer="char",
+    ngram_range=(3, 5),
+    min_df=2,
+    max_features=100000,
+    lowercase=True,
+    sublinear_tf=True
+)
+
+
+X_tfidf_train = vectorizer.fit_transform(
+    urls_train
+)
+
+X_tfidf_test = vectorizer.transform(
+    urls_test
+)
+
+
+print("TF-IDF created successfully!")
+
+print(
+    "TF-IDF training shape:",
+    X_tfidf_train.shape
+)
+
+print(
+    "TF-IDF testing shape:",
+    X_tfidf_test.shape
+)
+
+
+# ============================================================
+# SCALE NUMERIC FEATURES
+# ============================================================
+
+print()
+print("Scaling numeric features...")
+
+scaler = StandardScaler()
+
+X_numeric_train_scaled = scaler.fit_transform(
+    X_numeric_train
+)
+
+X_numeric_test_scaled = scaler.transform(
+    X_numeric_test
+)
+
+
+X_numeric_train_sparse = csr_matrix(
+    X_numeric_train_scaled
+)
+
+X_numeric_test_sparse = csr_matrix(
+    X_numeric_test_scaled
+)
+
+
+# ============================================================
+# COMBINE TF-IDF + NUMERIC FEATURES
+# ============================================================
+
+print()
+print("Combining TF-IDF and URL features...")
+
+
+X_train = hstack(
+    [
+        X_tfidf_train,
+        X_numeric_train_sparse
+    ],
+    format="csr"
+)
+
+
+X_test = hstack(
+    [
+        X_tfidf_test,
+        X_numeric_test_sparse
+    ],
+    format="csr"
+)
+
+
+print("Combined training shape:", X_train.shape)
+print("Combined testing shape:", X_test.shape)
+
+
+# ============================================================
+# CREATE LOGISTIC REGRESSION MODEL
+# ============================================================
+
+print()
+print("Creating Logistic Regression model...")
+
+
+model = LogisticRegression(
+    C=5.0,
+    max_iter=1000,
+    class_weight="balanced",
+    solver="liblinear",
+    random_state=42
 )
 
 
@@ -214,17 +366,41 @@ model = ExtraTreesClassifier(
 # TRAIN MODEL
 # ============================================================
 
+print()
+print("Training Logistic Regression model...")
+print("Please wait...")
+
+
 model.fit(
     X_train,
     y_train
 )
 
 
+print()
+print("Model trained successfully!")
+
+
 # ============================================================
 # PREDICTIONS
 # ============================================================
 
-y_pred = model.predict(X_test)
+print()
+print("Generating predictions...")
+
+
+y_pred = model.predict(
+    X_test
+)
+
+
+# ============================================================
+# PROBABILITIES
+# ============================================================
+
+probabilities = model.predict_proba(
+    X_test
+)
 
 
 # ============================================================
@@ -236,10 +412,12 @@ accuracy = accuracy_score(
     y_pred
 )
 
+
 report = classification_report(
     y_test,
     y_pred
 )
+
 
 matrix = confusion_matrix(
     y_test,
@@ -248,13 +426,26 @@ matrix = confusion_matrix(
 
 
 # ============================================================
-# SAVE MODEL AND FEATURES
+# SAVE MODEL
 # ============================================================
 
 joblib.dump(
     model,
     "model.pkl"
 )
+
+
+joblib.dump(
+    vectorizer,
+    "vectorizer.pkl"
+)
+
+
+joblib.dump(
+    scaler,
+    "scaler.pkl"
+)
+
 
 joblib.dump(
     feature_names,
@@ -263,12 +454,15 @@ joblib.dump(
 
 
 # ============================================================
-# OUTPUT
+# OUTPUT RESULTS
 # ============================================================
 
 print()
+print("============================================================")
+print("                 MODEL EVALUATION")
+print("============================================================")
 
-print("Model trained successfully!")
+print()
 
 print(
     f"Model accuracy: {accuracy:.2%}"
@@ -284,5 +478,15 @@ print(matrix)
 
 print()
 
-print("Model saved as: model.pkl")
-print("Features saved as: features.pkl")
+print("============================================================")
+print("                  FILES SAVED")
+print("============================================================")
+
+print()
+print("model.pkl")
+print("vectorizer.pkl")
+print("scaler.pkl")
+print("features.pkl")
+
+print()
+print("Training completed successfully!")
