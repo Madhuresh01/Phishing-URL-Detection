@@ -1,13 +1,10 @@
-import pandas as pd
-import re
 import joblib
+import numpy as np
+import pandas as pd
 
-from urllib.parse import urlparse
 from ucimlrepo import fetch_ucirepo
-
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import GroupShuffleSplit
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
@@ -15,246 +12,115 @@ from sklearn.metrics import (
     confusion_matrix
 )
 
-from scipy.sparse import csr_matrix, hstack
+
+print("=" * 70)
+print("PHISHING URL DETECTION - FINAL MODEL")
+print("=" * 70)
 
 
-# ============================================================
-# LOAD DATASET
-# ============================================================
+# ---------------------------------------------------------
+# 1. LOAD DATASET
+# ---------------------------------------------------------
+
+print("\nLOADING PHIUSIIL DATASET")
+print("=" * 70)
 
 dataset = fetch_ucirepo(id=967)
 
-data = dataset.data.features.copy()
-target = dataset.data.targets.values.ravel()
+df = dataset.data.features.copy()
+df["label"] = dataset.data.targets.iloc[:, 0].values
 
-print("Dataset loaded successfully!")
-print("Total URLs:", len(data))
-
-
-# ============================================================
-# FIND URL COLUMN
-# ============================================================
-
-url_column = None
-
-for column in data.columns:
-
-    if column.lower() == "url":
-        url_column = column
-        break
+print("Original dataset shape:", df.shape)
 
 
-if url_column is None:
-    raise ValueError("URL column not found in dataset.")
+# ---------------------------------------------------------
+# 2. REMOVE EXACT DUPLICATE URLs
+# ---------------------------------------------------------
+
+before = len(df)
+
+df = df.drop_duplicates(subset=["URL"]).reset_index(drop=True)
+
+after = len(df)
+
+print("Removed duplicate URLs:", before - after)
+print("Remaining URLs:", after)
 
 
-urls = (
-    data[url_column]
-    .astype(str)
-    .str.strip()
-)
+# ---------------------------------------------------------
+# 3. PREPARE URL + LABEL
+# ---------------------------------------------------------
+
+urls = df["URL"].astype(str)
+y = df["label"].astype(int)
 
 
-# ============================================================
-# NUMERIC FEATURE EXTRACTION
-# ============================================================
+# ---------------------------------------------------------
+# 4. EXTRACT DOMAIN FOR DOMAIN-AWARE SPLIT
+# ---------------------------------------------------------
 
-def extract_features(url):
+def extract_domain(url):
+    url = str(url).lower().strip()
 
-    parsed = urlparse(
-        url if "://" in url else "http://" + url
-    )
+    url = url.replace("https://", "")
+    url = url.replace("http://", "")
 
-    domain = (
-        parsed.netloc
-        .split("@")[-1]
-        .split(":")[0]
-        .lower()
-    )
+    domain = url.split("/")[0]
+    domain = domain.split("?")[0]
+    domain = domain.split("#")[0]
 
-    url_length = len(url)
-    domain_length = len(domain)
-
-    is_https = int(
-        parsed.scheme.lower() == "https"
-    )
-
-    is_domain_ip = int(
-        re.fullmatch(
-            r"\d+\.\d+\.\d+\.\d+",
-            domain
-        ) is not None
-    )
-
-    no_of_subdomain = max(
-        0,
-        domain.count(".") - 1
-    )
-
-    no_of_letters = sum(
-        c.isalpha()
-        for c in url
-    )
-
-    no_of_digits = sum(
-        c.isdigit()
-        for c in url
-    )
-
-    no_of_equals = url.count("=")
-
-    no_of_qmark = url.count("?")
-
-    no_of_ampersand = url.count("&")
-
-    no_of_other_special_chars = sum(
-        not c.isalnum() and c not in "=?&"
-        for c in url
-    )
-
-    special_char_count = sum(
-        not c.isalnum()
-        for c in url
-    )
-
-    special_char_ratio = (
-        special_char_count / url_length
-        if url_length > 0
-        else 0
-    )
-
-    letter_ratio = (
-        no_of_letters / url_length
-        if url_length > 0
-        else 0
-    )
-
-    digit_ratio = (
-        no_of_digits / url_length
-        if url_length > 0
-        else 0
-    )
-
-    tld = (
-        domain.rsplit(".", 1)[-1].lower()
-        if "." in domain
-        else ""
-    )
-
-    tld_length = len(tld)
-
-    return {
-        "URLLength": url_length,
-        "DomainLength": domain_length,
-        "IsDomainIP": is_domain_ip,
-        "NoOfSubDomain": no_of_subdomain,
-        "NoOfLettersInURL": no_of_letters,
-        "NoOfDegitsInURL": no_of_digits,
-        "NoOfEqualsInURL": no_of_equals,
-        "NoOfQMarkInURL": no_of_qmark,
-        "NoOfAmpersandInURL": no_of_ampersand,
-        "IsHTTPS": is_https,
-        "NoOfOtherSpecialCharsInURL": no_of_other_special_chars,
-        "SpacialCharRatioInURL": special_char_ratio,
-        "LetterRatioInURL": letter_ratio,
-        "DegitRatioInURL": digit_ratio,
-        "TLDLength": tld_length
-    }
+    return domain
 
 
-# ============================================================
-# FEATURE NAMES
-# ============================================================
-
-feature_names = [
-    "URLLength",
-    "DomainLength",
-    "IsDomainIP",
-    "NoOfSubDomain",
-    "NoOfLettersInURL",
-    "NoOfDegitsInURL",
-    "NoOfEqualsInURL",
-    "NoOfQMarkInURL",
-    "NoOfAmpersandInURL",
-    "IsHTTPS",
-    "NoOfOtherSpecialCharsInURL",
-    "SpacialCharRatioInURL",
-    "LetterRatioInURL",
-    "DegitRatioInURL",
-    "TLDLength"
-]
+domains = urls.apply(extract_domain)
 
 
-# ============================================================
-# CREATE NUMERIC FEATURES
-# ============================================================
+# ---------------------------------------------------------
+# 5. CREATE UNSEEN-DOMAIN TRAIN / TEST SPLIT
+# ---------------------------------------------------------
 
-print()
-print("Creating URL features...")
+print("\nCREATING UNSEEN-DOMAIN TRAIN/TEST SPLIT")
+print("=" * 70)
 
-numeric_features = (
-    urls
-    .apply(extract_features)
-)
-
-X_numeric = pd.DataFrame(
-    numeric_features.tolist()
-)[feature_names]
-
-print("Numeric features created!")
-print("Numeric feature shape:", X_numeric.shape)
-
-
-# ============================================================
-# TARGET
-# ============================================================
-
-y = target.astype(int)
-
-print("Target shape:", y.shape)
-
-print()
-print("Class distribution:")
-print("Phishing (0):", (y == 0).sum())
-print("Legitimate (1):", (y == 1).sum())
-
-
-# ============================================================
-# TRAIN / TEST SPLIT
-# ============================================================
-
-print()
-print("Splitting dataset...")
-
-(
-    urls_train,
-    urls_test,
-    X_numeric_train,
-    X_numeric_test,
-    y_train,
-    y_test
-) = train_test_split(
-    urls,
-    X_numeric,
-    y,
+splitter = GroupShuffleSplit(
+    n_splits=1,
     test_size=0.20,
-    random_state=42,
-    stratify=y
+    random_state=42
+)
+
+train_idx, test_idx = next(
+    splitter.split(
+        urls,
+        y,
+        groups=domains
+    )
+)
+
+X_train_urls = urls.iloc[train_idx]
+X_test_urls = urls.iloc[test_idx]
+
+y_train = y.iloc[train_idx]
+y_test = y.iloc[test_idx]
+
+train_domains = set(domains.iloc[train_idx])
+test_domains = set(domains.iloc[test_idx])
+
+print("Training URLs:", len(train_idx))
+print("Testing URLs:", len(test_idx))
+print("Training domains:", len(train_domains))
+print("Testing domains:", len(test_domains))
+print(
+    "Domain overlap:",
+    len(train_domains.intersection(test_domains))
 )
 
 
-print("Training samples:", len(urls_train))
-print("Testing samples:", len(urls_test))
+# ---------------------------------------------------------
+# 6. TF-IDF
+# ---------------------------------------------------------
 
-
-# ============================================================
-# TF-IDF
-# ============================================================
-
-print()
-print("Creating character-level TF-IDF features...")
-print("This may take some time...")
-
+print("\nTRAINING TF-IDF")
+print("=" * 70)
 
 vectorizer = TfidfVectorizer(
     analyzer="char",
@@ -265,93 +131,19 @@ vectorizer = TfidfVectorizer(
     sublinear_tf=True
 )
 
+X_train = vectorizer.fit_transform(X_train_urls)
+X_test = vectorizer.transform(X_test_urls)
 
-X_tfidf_train = vectorizer.fit_transform(
-    urls_train
-)
-
-X_tfidf_test = vectorizer.transform(
-    urls_test
-)
+print("TF-IDF training shape:", X_train.shape)
+print("TF-IDF testing shape:", X_test.shape)
 
 
-print("TF-IDF created successfully!")
+# ---------------------------------------------------------
+# 7. LOGISTIC REGRESSION
+# ---------------------------------------------------------
 
-print(
-    "TF-IDF training shape:",
-    X_tfidf_train.shape
-)
-
-print(
-    "TF-IDF testing shape:",
-    X_tfidf_test.shape
-)
-
-
-# ============================================================
-# SCALE NUMERIC FEATURES
-# ============================================================
-
-print()
-print("Scaling numeric features...")
-
-scaler = StandardScaler()
-
-X_numeric_train_scaled = scaler.fit_transform(
-    X_numeric_train
-)
-
-X_numeric_test_scaled = scaler.transform(
-    X_numeric_test
-)
-
-
-X_numeric_train_sparse = csr_matrix(
-    X_numeric_train_scaled
-)
-
-X_numeric_test_sparse = csr_matrix(
-    X_numeric_test_scaled
-)
-
-
-# ============================================================
-# COMBINE TF-IDF + NUMERIC FEATURES
-# ============================================================
-
-print()
-print("Combining TF-IDF and URL features...")
-
-
-X_train = hstack(
-    [
-        X_tfidf_train,
-        X_numeric_train_sparse
-    ],
-    format="csr"
-)
-
-
-X_test = hstack(
-    [
-        X_tfidf_test,
-        X_numeric_test_sparse
-    ],
-    format="csr"
-)
-
-
-print("Combined training shape:", X_train.shape)
-print("Combined testing shape:", X_test.shape)
-
-
-# ============================================================
-# CREATE LOGISTIC REGRESSION MODEL
-# ============================================================
-
-print()
-print("Creating Logistic Regression model...")
-
+print("\nTRAINING LOGISTIC REGRESSION")
+print("=" * 70)
 
 model = LogisticRegression(
     C=5.0,
@@ -361,132 +153,112 @@ model = LogisticRegression(
     random_state=42
 )
 
-
-# ============================================================
-# TRAIN MODEL
-# ============================================================
-
-print()
-print("Training Logistic Regression model...")
-print("Please wait...")
+model.fit(X_train, y_train)
 
 
-model.fit(
-    X_train,
-    y_train
-)
+# ---------------------------------------------------------
+# 8. UNSEEN-DOMAIN EVALUATION
+# ---------------------------------------------------------
 
+print("\nUNSEEN-DOMAIN EVALUATION")
+print("=" * 70)
 
-print()
-print("Model trained successfully!")
+predictions = model.predict(X_test)
 
+accuracy = accuracy_score(y_test, predictions)
 
-# ============================================================
-# PREDICTIONS
-# ============================================================
+print(f"\nAccuracy: {accuracy * 100:.2f}%")
 
-print()
-print("Generating predictions...")
-
-
-y_pred = model.predict(
-    X_test
-)
-
-
-# ============================================================
-# PROBABILITIES
-# ============================================================
-
-probabilities = model.predict_proba(
-    X_test
-)
-
-
-# ============================================================
-# MODEL EVALUATION
-# ============================================================
-
-accuracy = accuracy_score(
-    y_test,
-    y_pred
-)
-
-
-report = classification_report(
-    y_test,
-    y_pred
-)
-
-
-matrix = confusion_matrix(
-    y_test,
-    y_pred
-)
-
-
-# ============================================================
-# SAVE MODEL
-# ============================================================
-
-joblib.dump(
-    model,
-    "model.pkl"
-)
-
-
-joblib.dump(
-    vectorizer,
-    "vectorizer.pkl"
-)
-
-
-joblib.dump(
-    scaler,
-    "scaler.pkl"
-)
-
-
-joblib.dump(
-    feature_names,
-    "features.pkl"
-)
-
-
-# ============================================================
-# OUTPUT RESULTS
-# ============================================================
-
-print()
-print("============================================================")
-print("                 MODEL EVALUATION")
-print("============================================================")
-
-print()
-
+print("\nClassification Report:")
 print(
-    f"Model accuracy: {accuracy:.2%}"
+    classification_report(
+        y_test,
+        predictions,
+        target_names=[
+            "PHISHING (0)",
+            "LEGITIMATE (1)"
+        ]
+    )
 )
-
-print()
-
-print("Classification Report:")
-print(report)
 
 print("Confusion Matrix:")
-print(matrix)
+print(confusion_matrix(y_test, predictions))
 
-print()
 
-print("============================================================")
-print("                  FILES SAVED")
-print("============================================================")
+# ---------------------------------------------------------
+# 9. RETRAIN FINAL MODEL ON ALL AVAILABLE DATA
+# ---------------------------------------------------------
 
-print()
-print("model.pkl")
-print("vectorizer.pkl")
-print("scaler.pkl")
-print("features.pkl")
+print("\n" + "=" * 70)
+print("TRAINING FINAL PRODUCTION MODEL")
+print("=" * 70)
 
-print()
-print("Training completed successfully!")
+print("\nUsing all unique URLs for final training...")
+
+final_vectorizer = TfidfVectorizer(
+    analyzer="char",
+    ngram_range=(3, 5),
+    min_df=2,
+    max_features=100000,
+    lowercase=True,
+    sublinear_tf=True
+)
+
+X_all = final_vectorizer.fit_transform(urls)
+
+print("Final TF-IDF shape:", X_all.shape)
+
+
+final_model = LogisticRegression(
+    C=5.0,
+    max_iter=1000,
+    class_weight="balanced",
+    solver="liblinear",
+    random_state=42
+)
+
+final_model.fit(X_all, y)
+
+print("Final model trained successfully.")
+
+
+# ---------------------------------------------------------
+# 10. SAVE MODEL
+# ---------------------------------------------------------
+
+print("\nSAVING MODEL FILES")
+print("=" * 70)
+
+joblib.dump(final_model, "model.pkl")
+joblib.dump(final_vectorizer, "vectorizer.pkl")
+
+print("\nSaved:")
+print("  model.pkl")
+print("  vectorizer.pkl")
+
+
+# ---------------------------------------------------------
+# 11. FINAL SUMMARY
+# ---------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("TRAINING COMPLETE")
+print("=" * 70)
+
+print("\nFinal approach:")
+print("  URL")
+print("   ↓")
+print("  Character TF-IDF")
+print("   ↓")
+print("  Logistic Regression")
+print("   ↓")
+print("  PHISHING / LEGITIMATE")
+
+print("\nImportant:")
+print("  No trusted-domain whitelist")
+print("  No website-specific rules")
+print("  No user correction system")
+print("  No hard-coded website decisions")
+print("  Unseen-domain evaluation used")
+
+print("\nModel is ready for prediction.")
